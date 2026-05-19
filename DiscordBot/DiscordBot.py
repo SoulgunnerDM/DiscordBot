@@ -1,7 +1,8 @@
 import discord
-from keep_alive import keep_alive
 from discord.ext import commands
 import random
+import os  # <--- MAKE SURE THIS IS HERE!
+from keep_alive import keep_alive
 
 # Setup bot with command prefix '!'
 intents = discord.Intents.default()
