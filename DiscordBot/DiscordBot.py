@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands
 import random
+import re
 import os  # <--- MAKE SURE THIS IS HERE!
 from keep_alive import keep_alive
 
@@ -31,61 +32,111 @@ async def on_ready():
 
 @bot.command(name='roll')
 async def roll_dice(ctx, *args):
-    """Rolls a d20. Usage: !roll, !roll 5, !roll adv, or !roll 5 dis"""
+    """Roll dice. Examples:
+    !roll -> 1d20
+    !roll d20
+    !roll 2d20
+    !roll 3d6+2
+    !roll d20 adv
+    !roll 1d20 -2
+    """
     modifier = 0
     condition = None
-    
-    # Parse the arguments to find modifiers and advantage/disadvantage
-    for arg in args:
-        if arg.lower() in ['adv', 'a', 'advantage']:
-            condition = 'adv'
-        elif arg.lower() in ['dis', 'd', 'disadvantage']:
-            condition = 'dis'
-        else:
-            try:
-                modifier = int(arg)
-            except ValueError:
-                pass # Ignore typos or extra words
-                
-    # Roll two dice right out of the gate
-    roll1 = random.randint(1, 20)
-    roll2 = random.randint(1, 20)
-    
-    # Figure out which die to keep
-    if condition == 'adv':
-        final_roll = max(roll1, roll2)
-        roll_text = f"**{final_roll}** *(Rolled {roll1} and {roll2}, kept highest)*"
-        embed_title = f"📈 {ctx.author.display_name} rolls with Advantage!"
-    elif condition == 'dis':
-        final_roll = min(roll1, roll2)
-        roll_text = f"**{final_roll}** *(Rolled {roll1} and {roll2}, kept lowest)*"
-        embed_title = f"📉 {ctx.author.display_name} rolls with Disadvantage!"
-    else:
-        final_roll = roll1
-        roll_text = f"**{final_roll}**"
-        embed_title = f"🎲 {ctx.author.display_name} rolls a d20!"
+    count = 1
+    die_size = 20
 
-    total = final_roll + modifier
-    
-    # Base embed setup
-    embed = discord.Embed(title=embed_title, color=discord.Color.green())
-    
-    # Format the final description math
+    # Pattern for NdM with optional modifier, e.g. 3d6+2 or d20-1
+    dice_pattern = re.compile(r'^(?:(\d*)d(\d+))([+-]\d+)?$')
+
+    for arg in args:
+        a = arg.lower()
+        if a in ['adv', 'a', 'advantage']:
+            condition = 'adv'
+            continue
+        if a in ['dis', 'd', 'disadvantage']:
+            condition = 'dis'
+            continue
+
+        m = dice_pattern.match(a)
+        if m:
+            raw_count = m.group(1)
+            raw_die = m.group(2)
+            raw_mod = m.group(3)
+            count = int(raw_count) if raw_count not in [None, ''] else 1
+            die_size = int(raw_die)
+            if raw_mod:
+                modifier += int(raw_mod)
+            continue
+
+        # Standalone modifier like +3 or -2 or just 3
+        try:
+            modifier += int(a)
+        except ValueError:
+            pass
+
+    embed = discord.Embed(color=discord.Color.green())
+
+    # Advantage/Disadvantage logic only applies to single d20 rolls
+    if condition and die_size == 20 and count == 1:
+        roll1 = random.randint(1, 20)
+        roll2 = random.randint(1, 20)
+        if condition == 'adv':
+            final_roll = max(roll1, roll2)
+            roll_text = f"**{final_roll}** *(Rolled {roll1} and {roll2}, kept highest)*"
+            embed.title = f"📈 {ctx.author.display_name} rolls with Advantage!"
+        else:
+            final_roll = min(roll1, roll2)
+            roll_text = f"**{final_roll}** *(Rolled {roll1} and {roll2}, kept lowest)*"
+            embed.title = f"📉 {ctx.author.display_name} rolls with Disadvantage!"
+
+        total = final_roll + modifier
+        if modifier > 0:
+            embed.description = f"**Total: {total}** \n(Base: {roll_text} + {modifier})"
+        elif modifier < 0:
+            embed.description = f"**Total: {total}** \n(Base: {roll_text} {modifier})"
+        else:
+            embed.description = f"**Total: {total}** \n(Base: {roll_text})"
+
+        # Check for nat 20 / nat 1 on the final kept die
+        if final_roll == 20:
+            embed.color = discord.Color.gold()
+            embed.add_field(name="Result", value="🌟 **NATURAL 20! Critical Success!** 🌟", inline=False)
+        elif final_roll == 1:
+            embed.color = discord.Color.dark_red()
+            embed.add_field(name="Result", value="💀 **NATURAL 1! Critical Failure!** 💀", inline=False)
+
+        await ctx.send(embed=embed)
+        return
+
+    # General case: roll N dice of size M and sum them
+    rolls = [random.randint(1, die_size) for _ in range(count)]
+    subtotal = sum(rolls)
+    total = subtotal + modifier
+
+    if count == 1:
+        roll_text = f"**{rolls[0]}** (d{die_size})"
+        embed.title = f"🎲 {ctx.author.display_name} rolls a d{die_size}!"
+    else:
+        roll_text = f"**{subtotal}** *(Rolled: {', '.join(str(r) for r in rolls)})* (d{die_size} x{count})"
+        embed.title = f"🎲 {ctx.author.display_name} rolls {count}d{die_size}!"
+
     if modifier > 0:
         embed.description = f"**Total: {total}** \n(Base: {roll_text} + {modifier})"
     elif modifier < 0:
         embed.description = f"**Total: {total}** \n(Base: {roll_text} {modifier})"
     else:
         embed.description = f"**Total: {total}** \n(Base: {roll_text})"
-        
-    # Check for Critical Success or Failure on the final kept die
-    if final_roll == 20:
-        embed.color = discord.Color.gold()
-        embed.add_field(name="Result", value="🌟 **NATURAL 20! Critical Success!** 🌟", inline=False)
-    elif final_roll == 1:
-        embed.color = discord.Color.dark_red()
-        embed.add_field(name="Result", value="💀 **NATURAL 1! Critical Failure!** 💀", inline=False)
-        
+
+    # If this was a single d20 roll, check for nat 20/1
+    if die_size == 20 and count == 1:
+        final_roll = rolls[0]
+        if final_roll == 20:
+            embed.color = discord.Color.gold()
+            embed.add_field(name="Result", value="🌟 **NATURAL 20! Critical Success!** 🌟", inline=False)
+        elif final_roll == 1:
+            embed.color = discord.Color.dark_red()
+            embed.add_field(name="Result", value="💀 **NATURAL 1! Critical Failure!** 💀", inline=False)
+
     await ctx.send(embed=embed)
 
 @bot.command(name='attack')
@@ -283,6 +334,6 @@ async def heal_player(ctx, target: str, amount: int):
     else:
         await ctx.send(f"Invalid target. Please choose from: {', '.join(party_hp.keys())}.")
 
-# Run the bot
-keep_alive() # <--- Add this line right here
+# Run
+keep_alive()
 bot.run(os.environ.get('DISCORD_TOKEN'))
