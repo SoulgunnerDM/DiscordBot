@@ -258,6 +258,7 @@ async def custom_help(ctx):
         "**`!status`**\nShows current health of the party and enemies.\n\n"
         "**`!attack [Name] [Target]`**\nRolls a d100. Target is auto-selected if there's only one enemy. \n*Example: `!attack Nijiro` or `!attack Mitsuki Garuda`*\n\n"
         "**`!heal [Name] [Amount]`**\nRestores HP to a party member. \n*Example: `!heal Jin 50`*"
+        "**`!roll [Dice] [Modifiers]`**\nRolls dice with optional modifiers and conditions. \n*Examples: `!roll d20 adv`, `!roll 2d6+3`, `!roll d20 -2`*"
     ), inline=False)
     
     embed.add_field(name="👑 Game Master Commands", value=(
