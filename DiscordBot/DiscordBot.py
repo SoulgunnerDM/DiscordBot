@@ -257,8 +257,8 @@ async def custom_help(ctx):
     embed.add_field(name="🛡️ Player Commands", value=(
         "**`!status`**\nShows current health of the party and enemies.\n\n"
         "**`!attack [Name] [Target]`**\nRolls a d100. Target is auto-selected if there's only one enemy. \n*Example: `!attack Nijiro` or `!attack Mitsuki Garuda`*\n\n"
-        "**`!heal [Name] [Amount]`**\nRestores HP to a party member. \n*Example: `!heal Jin 50`*"
-        "**`!roll [Dice] [Modifiers]`**\nRolls dice with optional modifiers and conditions. \n*Examples: `!roll d20 adv`, `!roll 2d6+3`, `!roll d20 -2`*"
+        "**`!heal [Name] [Amount]`**\nRestores HP to a party member. \n*Example: `!heal Jin 50`*\n\n"
+        "**`!roll [Dice] [Modifiers]`**\nRolls dice with optional modifiers and conditions. \n*Examples: `!roll d20 adv`, `!roll 2d6+3`, `!roll d20 -2`*\n\n"
     ), inline=False)
     
     embed.add_field(name="👑 Game Master Commands", value=(
@@ -266,7 +266,7 @@ async def custom_help(ctx):
         "**`!spawnminion [Name] [HP]`**\nSpawns an add. \n*Example: `!spawnminion Bomb 100`*\n\n"
         "**`!clearminions`**\nWipes all active adds from the board.\n\n"
         "**`!bossdmg [Target] [Amount] [Mechanic]`**\nDeals unavoidable damage. Target can be a Character or 'All'.\n*Example: `!bossdmg All 50 Aerial-Blast`*\n\n"
-        "**`!reset`**\nManually restores all party members to max HP and clears all enemies."
+        "**`!reset`**\nManually restores all party members to max HP and clears all enemies.\n\n"
     ), inline=False)
     
     embed.set_footer(text=f"Valid Characters: {', '.join(party_hp.keys())}")
