@@ -218,10 +218,14 @@ async def player_attack(ctx, player_name: str, target: str = ""):
 
 @bot.command(name='reset')
 async def reset_party(ctx):
-    """Resets all party members to max HP and clears the board."""
+    """Resets only the CURRENT active party members to max HP and clears the board."""
     global party_hp, bosses, minions
     
-    party_hp = max_party_hp.copy()
+    # Loop through only the players currently active in the party and match to their max HP
+    for player in list(party_hp.keys()):
+        party_hp[player] = max_party_hp[player]
+    
+    # Clear out all enemies completely
     bosses = {}
     minions = {}
     
