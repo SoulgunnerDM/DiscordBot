@@ -2,7 +2,7 @@ import discord
 from discord.ext import commands
 import random
 import re
-import os  # <--- MAKE SURE THIS IS HERE!
+import os
 from keep_alive import keep_alive
 
 # Setup bot with command prefix '!'
@@ -142,7 +142,7 @@ async def roll_dice(ctx, *args):
 @bot.command(name='attack')
 async def player_attack(ctx, player_name: str, target: str = ""):
     """Allows a player to attack. Usage: !attack Nijiro [TargetName]"""
-    global bosses, minions
+    global bosses, minions, party_hp
     
     player_name = player_name.capitalize()
     
@@ -154,10 +154,9 @@ async def player_attack(ctx, player_name: str, target: str = ""):
     if target == "":
         total_enemies = len(bosses) + len(minions)
         if total_enemies == 0:
-            await ctx.send("There are no active enemies to attack!")
+            await ctx.send("There are no active enemies to attack! Specify a party member if you intend to friendly fire.")
             return
         elif total_enemies == 1:
-            # Auto-select the only enemy on the board
             if len(bosses) == 1:
                 target = list(bosses.keys())[0]
             else:
@@ -184,8 +183,17 @@ async def player_attack(ctx, player_name: str, target: str = ""):
     embed = discord.Embed(title=f"⚔️ {player_name} Attacks!", color=embed_color)
     embed.add_field(name="Damage Rolled", value=roll_text, inline=False)
 
-    # Hitting a Boss
-    if target in bosses:
+    # TARGET: A Party Member (Friendly Fire)
+    if target in party_hp:
+        party_hp[target] = max(0, party_hp[target] - damage)
+        embed.color = discord.Color.dark_purple()
+        embed.title = f"⚠️ Friendly Fire! {player_name} strikes {target}! ⚠️"
+        embed.add_field(name=f"{target} HP Remaining", value=f"❤️ {party_hp[target]}/{max_party_hp[target]} HP", inline=False)
+        if party_hp[target] <= 0:
+            embed.description = f"💀 **{target} has been knocked out by an ally!** 💀"
+
+    # TARGET: A Boss
+    elif target in bosses:
         bosses[target]["hp"] -= damage
         if bosses[target]["hp"] <= 0:
             embed.description = f"🎉 **{target} has been defeated!** 🎉"
@@ -193,7 +201,7 @@ async def player_attack(ctx, player_name: str, target: str = ""):
         else:
             embed.add_field(name=f"{target} HP Remaining", value=f"❤️ {bosses[target]['hp']}/{bosses[target]['max_hp']}", inline=False)
             
-    # Hitting a Minion
+    # TARGET: A Minion
     elif target in minions:
         minions[target] -= damage
         if minions[target] <= 0:
@@ -227,8 +235,11 @@ async def check_status(ctx):
     
     # Party Status
     party_text = ""
-    for role, hp in party_hp.items():
-        party_text += f"**{role}:** {hp}/{max_party_hp[role]} HP\n"
+    if party_hp:
+        for role, hp in party_hp.items():
+            party_text += f"**{role}:** {hp}/{max_party_hp[role]} HP\n"
+    else:
+        party_text = "*No active party members.*"
     embed.add_field(name="✨ Party Status", value=party_text, inline=False)
     
     # Boss Status
@@ -256,24 +267,54 @@ async def custom_help(ctx):
     
     embed.add_field(name="🛡️ Player Commands", value=(
         "**`!status`**\nShows current health of the party and enemies.\n\n"
-        "**`!attack [Name] [Target]`**\nRolls a d100. Target is auto-selected if there's only one enemy. \n*Example: `!attack Nijiro` or `!attack Mitsuki Garuda`*\n\n"
-        "**`!heal [Name] [Amount]`**\nRestores HP to a party member. \n*Example: `!heal Jin 50`*\n\n"
-        "**`!roll [Dice] [Modifiers]`**\nRolls dice with optional modifiers and conditions. \n*Examples: `!roll d20 adv`, `!roll 2d6+3`, `!roll d20 -2`*\n\n"
+        "**`!attack [Name] [Target]`**\nRolls a d100. Target is auto-selected if there's only one enemy. Target can be an enemy or a party member for friendly fire.\n*Example: `!attack Nijiro Jin` or `!attack Mitsuki Garuda`*\n\n"
+        "**`!heal [Name] [Amount]`**\nRestores HP to a party member.\n*Example: `!heal Jin 50`*\n\n"
+        "**`!roll [Dice] [Modifiers]`**\nRolls dice with optional modifiers and conditions.\n*Examples: `!roll d20 adv`, `!roll 2d6+3`, `!roll d20 -2`*\n\n"
     ), inline=False)
     
     embed.add_field(name="👑 Game Master Commands", value=(
         "**`!startboss [Name] [HP]`**\nSpawns a boss and fully heals the party. Can be used multiple times for multi-boss fights.\n*Example: `!startboss Ifrit 1500`*\n\n"
-        "**`!spawnminion [Name] [HP]`**\nSpawns an add. \n*Example: `!spawnminion Bomb 100`*\n\n"
+        "**`!spawnminion [Name] [HP]`**\nSpawns an add.\n*Example: `!spawnminion Bomb 100`*\n\n"
         "**`!clearminions`**\nWipes all active adds from the board.\n\n"
         "**`!bossdmg [Target] [Amount] [Mechanic]`**\nDeals unavoidable damage. Target can be a Character or 'All'.\n*Example: `!bossdmg All 50 Aerial-Blast`*\n\n"
+        "**`!addplayer [Name] [MaxHP]`**\nAdds a player to the party database.\n*Example: `!addplayer G-raha 350`*\n\n"
+        "**`!removeplayer [Name]`**\nRemoves a player from the party tracking.\n*Example: `!removeplayer Jin`*\n\n"
         "**`!reset`**\nManually restores all party members to max HP and clears all enemies.\n\n"
     ), inline=False)
     
-    embed.set_footer(text=f"Valid Characters: {', '.join(party_hp.keys())}")
+    valid_chars = ', '.join(party_hp.keys()) if party_hp else "None"
+    embed.set_footer(text=f"Valid Characters: {valid_chars}")
     
     await ctx.send(embed=embed)
 
 # --- GM ONLY COMMANDS ---
+
+@bot.command(name='addplayer')
+async def add_player(ctx, name: str, max_hp: int):
+    """GM Command to dynamically add or expand a party member roster."""
+    global party_hp, max_party_hp
+    name = name.capitalize()
+    
+    max_party_hp[name] = max_hp
+    party_hp[name] = max_hp
+    
+    await ctx.send(f"⚔️ **A new ally joins the fray!** {name} has been added with {max_hp} Max HP.")
+    await check_status(ctx)
+
+@bot.command(name='removeplayer')
+async def remove_player(ctx, name: str):
+    """GM Command to dismiss or remove a party member."""
+    global party_hp, max_party_hp
+    name = name.capitalize()
+    
+    if name in party_hp:
+        del party_hp[name]
+        if name in max_party_hp:
+            del max_party_hp[name]
+        await ctx.send(f"👋 **{name} leaves the party.**")
+    else:
+        await ctx.send(f"Could not find a character named '{name}' in the party tracker.")
+    await check_status(ctx)
 
 @bot.command(name='startboss')
 async def start_boss(ctx, name: str, hp: int):
@@ -326,7 +367,7 @@ async def boss_damage(ctx, target: str, amount: int, mechanic_name: str = "Auto-
 @bot.command(name='heal')
 async def heal_player(ctx, target: str, amount: int):
     """Allows healers to restore HP."""
-    global party_hp
+    global party_hp, max_party_hp
     target = target.capitalize()
     
     if target in party_hp:
