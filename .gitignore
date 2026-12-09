@@ -361,3 +361,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# Bot save data
+DiscordBot/data.json
+DiscordBot/data.tmp

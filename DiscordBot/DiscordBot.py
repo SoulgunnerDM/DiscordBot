@@ -1,385 +1,380 @@
-import discord
-from discord.ext import commands
+import json
+import os
 import random
 import re
-import os
+from pathlib import Path
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
 from keep_alive import keep_alive
 
-# Setup bot with command prefix '!'
-intents = discord.Intents.default()
-intents.message_content = True
-bot = commands.Bot(command_prefix='!', intents=intents)
+# ---------------------------------------------------------------------------
+# State: one party + one enemy list per server, saved to data.json
+# ---------------------------------------------------------------------------
 
-# Remove the default help command so we can use our custom one
-bot.remove_command('help')
+DATA_FILE = Path(__file__).with_name("data.json")
 
-# Game State Data Structures
-party_hp = {
-    "Nijiro": 300,
-    "Mitsuki": 300,
-    "Jin": 200,
-}
-max_party_hp = party_hp.copy()
 
-bosses = {} # Tracks multiple bosses: {"Name": {"hp": 1000, "max_hp": 1000}}
-minions = {} # Keeps track of all spawned adds
+def load_state():
+    try:
+        return json.loads(DATA_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state():
+    # Write to a temp file first so a crash mid-save can't corrupt the data.
+    tmp = DATA_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp.replace(DATA_FILE)
+
+
+state = load_state()
+
+
+def board(guild_id):
+    """The party and enemies for a server: {"party": {name: {hp, max}}, "enemies": {...}}"""
+    return state.setdefault(str(guild_id), {"party": {}, "enemies": {}})
+
+
+def find(group, name):
+    """Case-insensitive lookup. Returns the stored key, or None."""
+    for key in group:
+        if key.lower() == name.strip().lower():
+            return key
+    return None
+
+
+def hp_line(entry):
+    return f"{entry['hp']}/{entry['max']} HP"
+
+
+def damage(group, key, amount):
+    """Subtract HP, floor at 0. Returns True if that took them to 0."""
+    group[key]["hp"] = max(0, group[key]["hp"] - amount)
+    return group[key]["hp"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Bot setup
+# ---------------------------------------------------------------------------
+
+
+class RPBot(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix=commands.when_mentioned, intents=discord.Intents.default())
+
+    async def setup_hook(self):
+        await self.tree.sync()
+
+
+bot = RPBot()
+
+# Anyone with "Manage Server" counts as the GM.
+gm_only = app_commands.checks.has_permissions(manage_guild=True)
+
 
 @bot.event
 async def on_ready():
-    print(f'FFXIV RP Bot is online as {bot.user}')
+    print(f"Online as {bot.user}")
 
-# --- PLAYER COMMANDS ---
 
-@bot.command(name='roll')
-async def roll_dice(ctx, *args):
-    """Roll dice. Examples:
-    !roll -> 1d20
-    !roll d20
-    !roll 2d20
-    !roll 3d6+2
-    !roll d20 adv
-    !roll 1d20 -2
-    """
-    modifier = 0
-    condition = None
-    count = 1
-    die_size = 20
+@bot.tree.error
+async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.MissingPermissions):
+        msg = "Only the GM (someone with Manage Server) can use that."
+    else:
+        print(f"Command error: {error!r}")
+        msg = "Something went wrong with that command."
+    if interaction.response.is_done():
+        await interaction.followup.send(msg, ephemeral=True)
+    else:
+        await interaction.response.send_message(msg, ephemeral=True)
 
-    # Pattern for NdM with optional modifier, e.g. 3d6+2 or d20-1
-    dice_pattern = re.compile(r'^(?:(\d*)d(\d+))([+-]\d+)?$')
 
-    for arg in args:
-        a = arg.lower()
-        if a in ['adv', 'a', 'advantage']:
-            condition = 'adv'
-            continue
-        if a in ['dis', 'd', 'disadvantage']:
-            condition = 'dis'
-            continue
+# ---------------------------------------------------------------------------
+# Autocomplete
+# ---------------------------------------------------------------------------
 
-        m = dice_pattern.match(a)
-        if m:
-            raw_count = m.group(1)
-            raw_die = m.group(2)
-            raw_mod = m.group(3)
-            count = int(raw_count) if raw_count not in [None, ''] else 1
-            die_size = int(raw_die)
-            if raw_mod:
-                modifier += int(raw_mod)
-            continue
 
-        # Standalone modifier like +3 or -2 or just 3
-        try:
-            modifier += int(a)
-        except ValueError:
-            pass
+def suggest(names, current):
+    current = current.lower()
+    return [app_commands.Choice(name=n, value=n) for n in names if current in n.lower()][:25]
 
-    embed = discord.Embed(color=discord.Color.green())
 
-    # Advantage/Disadvantage logic only applies to single d20 rolls
-    if condition and die_size == 20 and count == 1:
-        roll1 = random.randint(1, 20)
-        roll2 = random.randint(1, 20)
-        if condition == 'adv':
-            final_roll = max(roll1, roll2)
-            roll_text = f"**{final_roll}** *(Rolled {roll1} and {roll2}, kept highest)*"
-            embed.title = f"📈 {ctx.author.display_name} rolls with Advantage!"
-        else:
-            final_roll = min(roll1, roll2)
-            roll_text = f"**{final_roll}** *(Rolled {roll1} and {roll2}, kept lowest)*"
-            embed.title = f"📉 {ctx.author.display_name} rolls with Disadvantage!"
+async def party_ac(interaction: discord.Interaction, current: str):
+    return suggest(board(interaction.guild_id)["party"], current)
 
-        total = final_roll + modifier
-        if modifier > 0:
-            embed.description = f"**Total: {total}** \n(Base: {roll_text} + {modifier})"
-        elif modifier < 0:
-            embed.description = f"**Total: {total}** \n(Base: {roll_text} {modifier})"
-        else:
-            embed.description = f"**Total: {total}** \n(Base: {roll_text})"
 
-        # Check for nat 20 / nat 1 on the final kept die
-        if final_roll == 20:
-            embed.color = discord.Color.gold()
-            embed.add_field(name="Result", value="🌟 **NATURAL 20! Critical Success!** 🌟", inline=False)
-        elif final_roll == 1:
-            embed.color = discord.Color.dark_red()
-            embed.add_field(name="Result", value="💀 **NATURAL 1! Critical Failure!** 💀", inline=False)
+async def enemy_ac(interaction: discord.Interaction, current: str):
+    return suggest(board(interaction.guild_id)["enemies"], current)
 
-        await ctx.send(embed=embed)
+
+async def anyone_ac(interaction: discord.Interaction, current: str):
+    b = board(interaction.guild_id)
+    return suggest([*b["enemies"], *b["party"]], current)
+
+
+# ---------------------------------------------------------------------------
+# Player commands
+# ---------------------------------------------------------------------------
+
+DICE_RE = re.compile(r"^(\d*)d(\d+)$", re.IGNORECASE)
+
+
+@bot.tree.command(name="roll", description="Roll dice, e.g. d20, 2d6, 3d8 with an optional modifier")
+@app_commands.describe(
+    dice="Dice to roll, like d20 or 2d6 (default d20)",
+    modifier="Number added to the total (can be negative)",
+    mode="Advantage or disadvantage (single d20 only)",
+)
+@app_commands.choices(mode=[
+    app_commands.Choice(name="Advantage", value="adv"),
+    app_commands.Choice(name="Disadvantage", value="dis"),
+])
+async def roll(interaction: discord.Interaction, dice: str = "d20", modifier: int = 0, mode: str | None = None):
+    m = DICE_RE.match(dice.strip())
+    if not m:
+        await interaction.response.send_message("Use a format like `d20` or `2d6`.", ephemeral=True)
+        return
+    count, sides = int(m.group(1) or 1), int(m.group(2))
+    if not (1 <= count <= 50 and 2 <= sides <= 1000):
+        await interaction.response.send_message("Keep it to 1-50 dice with 2-1000 sides.", ephemeral=True)
         return
 
-    # General case: roll N dice of size M and sum them
-    rolls = [random.randint(1, die_size) for _ in range(count)]
-    subtotal = sum(rolls)
-    total = subtotal + modifier
+    name = interaction.user.display_name
+    single_d20 = count == 1 and sides == 20
+    note = ""
 
-    if count == 1:
-        roll_text = f"**{rolls[0]}** (d{die_size})"
-        embed.title = f"🎲 {ctx.author.display_name} rolls a d{die_size}!"
+    if mode and single_d20:
+        a, b = random.randint(1, 20), random.randint(1, 20)
+        kept = max(a, b) if mode == "adv" else min(a, b)
+        rolls = [kept]
+        note = f" *(rolled {a} and {b}, kept {'highest' if mode == 'adv' else 'lowest'})*"
+        title = f"{name} rolls with {'Advantage' if mode == 'adv' else 'Disadvantage'}"
     else:
-        roll_text = f"**{subtotal}** *(Rolled: {', '.join(str(r) for r in rolls)})* (d{die_size} x{count})"
-        embed.title = f"🎲 {ctx.author.display_name} rolls {count}d{die_size}!"
+        rolls = [random.randint(1, sides) for _ in range(count)]
+        if count > 1:
+            note = f" *({', '.join(map(str, rolls))})*"
+        title = f"{name} rolls {count if count > 1 else ''}d{sides}"
+        if mode:
+            title += " (adv/dis only applies to a single d20)"
 
-    if modifier > 0:
-        embed.description = f"**Total: {total}** \n(Base: {roll_text} + {modifier})"
-    elif modifier < 0:
-        embed.description = f"**Total: {total}** \n(Base: {roll_text} {modifier})"
-    else:
-        embed.description = f"**Total: {total}** \n(Base: {roll_text})"
+    total = sum(rolls) + modifier
+    embed = discord.Embed(title=f"🎲 {title}", color=discord.Color.green())
+    embed.description = f"**Total: {total}**\n{sum(rolls)}{note}" + (f" {modifier:+d}" if modifier else "")
 
-    # If this was a single d20 roll, check for nat 20/1
-    if die_size == 20 and count == 1:
-        final_roll = rolls[0]
-        if final_roll == 20:
-            embed.color = discord.Color.gold()
-            embed.add_field(name="Result", value="🌟 **NATURAL 20! Critical Success!** 🌟", inline=False)
-        elif final_roll == 1:
-            embed.color = discord.Color.dark_red()
-            embed.add_field(name="Result", value="💀 **NATURAL 1! Critical Failure!** 💀", inline=False)
+    if single_d20 and rolls[0] == 20:
+        embed.color = discord.Color.gold()
+        embed.add_field(name="Result", value="🌟 **NATURAL 20!** 🌟", inline=False)
+    elif single_d20 and rolls[0] == 1:
+        embed.color = discord.Color.dark_red()
+        embed.add_field(name="Result", value="💀 **NATURAL 1!** 💀", inline=False)
 
-    await ctx.send(embed=embed)
+    await interaction.response.send_message(embed=embed)
 
-@bot.command(name='attack')
-async def player_attack(ctx, player_name: str, target: str = ""):
-    """Allows a player to attack. Usage: !attack Nijiro [TargetName]"""
-    global bosses, minions, party_hp
-    
-    player_name = player_name.capitalize()
-    
-    if player_name not in party_hp:
-        await ctx.send(f"Invalid character name! Please choose from: {', '.join(party_hp.keys())}.")
+
+@bot.tree.command(name="attack", description="Attack with a d100. A natural 100 deals double damage.")
+@app_commands.describe(attacker="Who is attacking", target="Who to hit (optional if there's only one enemy)")
+@app_commands.autocomplete(attacker=party_ac, target=anyone_ac)
+@app_commands.guild_only()
+async def attack(interaction: discord.Interaction, attacker: str, target: str | None = None):
+    b = board(interaction.guild_id)
+
+    who = find(b["party"], attacker)
+    if not who:
+        await interaction.response.send_message(f"'{attacker}' isn't in the party. Use `/party add` first.", ephemeral=True)
         return
 
-    # Auto-target logic if no target is specified
-    if target == "":
-        total_enemies = len(bosses) + len(minions)
-        if total_enemies == 0:
-            await ctx.send("There are no active enemies to attack! Specify a party member if you intend to friendly fire.")
-            return
-        elif total_enemies == 1:
-            if len(bosses) == 1:
-                target = list(bosses.keys())[0]
-            else:
-                target = list(minions.keys())[0]
-        else:
-            await ctx.send("There are multiple enemies on the board! Please specify your target. *(Example: `!attack Nijiro Ifrit`)*")
+    if target:
+        in_party, in_enemies = find(b["party"], target), find(b["enemies"], target)
+        if not (in_party or in_enemies):
+            await interaction.response.send_message(f"Can't find a target named '{target}'.", ephemeral=True)
             return
     else:
-        target = target.capitalize()
+        if len(b["enemies"]) != 1:
+            msg = "There are no enemies to attack." if not b["enemies"] else "Multiple enemies are out. Pick a target."
+            await interaction.response.send_message(msg, ephemeral=True)
+            return
+        in_party, in_enemies = None, next(iter(b["enemies"]))
 
-    # Roll d100
-    roll = random.randint(1, 100)
-    
-    # Check for Critical Hit!
-    if roll == 100:
-        damage = roll * 2
-        embed_color = discord.Color.gold()
-        roll_text = f"🎲 **{roll}** (d100)\n💥 **CRITICAL DIRECT HIT! Damage Doubled!** (Total: **{damage}**)"
+    roll_value = random.randint(1, 100)
+    crit = roll_value == 100
+    dmg = roll_value * 2 if crit else roll_value
+
+    if in_enemies:
+        group, key = b["enemies"], in_enemies
+        embed = discord.Embed(title=f"⚔️ {who} attacks {key}!", color=discord.Color.gold() if crit else discord.Color.red())
     else:
-        damage = roll
-        embed_color = discord.Color.red()
-        roll_text = f"🎲 **{damage}** (d100)"
+        group, key = b["party"], in_party
+        embed = discord.Embed(title=f"⚠️ Friendly fire! {who} strikes {key}!", color=discord.Color.dark_purple())
 
-    embed = discord.Embed(title=f"⚔️ {player_name} Attacks!", color=embed_color)
-    embed.add_field(name="Damage Rolled", value=roll_text, inline=False)
+    embed.add_field(
+        name="Damage",
+        value=f"🎲 **{roll_value}**" + (f"\n💥 **CRITICAL HIT!** Doubled to **{dmg}**" if crit else ""),
+        inline=False,
+    )
 
-    # TARGET: A Party Member (Friendly Fire)
-    if target in party_hp:
-        party_hp[target] = max(0, party_hp[target] - damage)
-        embed.color = discord.Color.dark_purple()
-        embed.title = f"⚠️ Friendly Fire! {player_name} strikes {target}! ⚠️"
-        embed.add_field(name=f"{target} HP Remaining", value=f"❤️ {party_hp[target]}/{max_party_hp[target]} HP", inline=False)
-        if party_hp[target] <= 0:
-            embed.description = f"💀 **{target} has been knocked out by an ally!** 💀"
-
-    # TARGET: A Boss
-    elif target in bosses:
-        bosses[target]["hp"] -= damage
-        if bosses[target]["hp"] <= 0:
-            embed.description = f"🎉 **{target} has been defeated!** 🎉"
-            del bosses[target]
-        else:
-            embed.add_field(name=f"{target} HP Remaining", value=f"❤️ {bosses[target]['hp']}/{bosses[target]['max_hp']}", inline=False)
-            
-    # TARGET: A Minion
-    elif target in minions:
-        minions[target] -= damage
-        if minions[target] <= 0:
-            embed.description = f"🎉 **{target} has been destroyed!** 🎉"
-            del minions[target]
-        else:
-            embed.add_field(name=f"{target} HP Remaining", value=f"❤️ {minions[target]}", inline=False)
-            
+    down = damage(group, key, dmg)
+    if down and in_enemies:
+        embed.description = f"🎉 **{key} has been defeated!**"
+        del group[key]
+    elif down:
+        embed.description = f"💀 **{key} is knocked out!**"
     else:
-        await ctx.send(f"Could not find a target named '{target}'. Did you spell it right?")
+        embed.add_field(name=f"{key}", value=f"❤️ {hp_line(group[key])}", inline=False)
+
+    save_state()
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="heal", description="Restore HP to a party member")
+@app_commands.describe(target="Who to heal", amount="How much HP to restore")
+@app_commands.autocomplete(target=party_ac)
+@app_commands.guild_only()
+async def heal(interaction: discord.Interaction, target: str, amount: app_commands.Range[int, 1]):
+    party = board(interaction.guild_id)["party"]
+    key = find(party, target)
+    if not key:
+        await interaction.response.send_message(f"'{target}' isn't in the party.", ephemeral=True)
         return
-        
-    await ctx.send(embed=embed)
+    party[key]["hp"] = min(party[key]["max"], party[key]["hp"] + amount)
+    save_state()
+    await interaction.response.send_message(f"💚 **{key}** healed for {amount}. ({hp_line(party[key])})")
 
-@bot.command(name='reset')
-async def reset_party(ctx):
-    """Resets only the CURRENT active party members to max HP and clears the board."""
-    global party_hp, bosses, minions
-    
-    # Loop through only the players currently active in the party and match to their max HP
-    for player in list(party_hp.keys()):
-        party_hp[player] = max_party_hp[player]
-    
-    # Clear out all enemies completely
-    bosses = {}
-    minions = {}
-    
-    await ctx.send("✨ **The party rests and recovers all HP! All enemies have been cleared from the board.** ✨")
-    await check_status(ctx)
 
-@bot.command(name='status')
-async def check_status(ctx):
-    """Displays current HP of the party, bosses, and minions."""
-    embed = discord.Embed(title="🛡️ Encounter Status 🛡️", color=discord.Color.blue())
-    
-    # Party Status
-    party_text = ""
-    if party_hp:
-        for role, hp in party_hp.items():
-            party_text += f"**{role}:** {hp}/{max_party_hp[role]} HP\n"
-    else:
-        party_text = "*No active party members.*"
-    embed.add_field(name="✨ Party Status", value=party_text, inline=False)
-    
-    # Boss Status
-    if bosses:
-        boss_text = ""
-        for b_name, b_data in bosses.items():
-            boss_text += f"**{b_name}:** {b_data['hp']}/{b_data['max_hp']} HP\n"
-        embed.add_field(name="😈 Active Bosses", value=boss_text, inline=False)
-    else:
-        embed.add_field(name="😈 Bosses", value="No active bosses.", inline=False)
-        
-    # Minion Status
-    if minions:
-        minion_text = ""
-        for m_name, m_hp in minions.items():
-            minion_text += f"**{m_name}:** {m_hp} HP\n"
-        embed.add_field(name="👾 Active Minions", value=minion_text, inline=False)
-        
-    await ctx.send(embed=embed)
+def status_embed(b):
+    embed = discord.Embed(title="🛡️ Encounter Status", color=discord.Color.blue())
+    party = "\n".join(f"**{n}:** {hp_line(e)}" for n, e in b["party"].items()) or "*Nobody yet. Use `/party add`.*"
+    embed.add_field(name="✨ Party", value=party, inline=False)
+    if b["enemies"]:
+        enemies = "\n".join(f"**{n}:** {hp_line(e)}" for n, e in b["enemies"].items())
+        embed.add_field(name="😈 Enemies", value=enemies, inline=False)
+    return embed
 
-@bot.command(name='help')
-async def custom_help(ctx):
-    """Displays this custom help menu."""
-    embed = discord.Embed(title="📜 RP Combat Manual", description="Here are all the commands you can use in combat:", color=discord.Color.gold())
-    
-    embed.add_field(name="🛡️ Player Commands", value=(
-        "**`!status`**\nShows current health of the party and enemies.\n\n"
-        "**`!attack [Name] [Target]`**\nRolls a d100. Target is auto-selected if there's only one enemy. Target can be an enemy or a party member for friendly fire.\n*Example: `!attack Nijiro Jin` or `!attack Mitsuki Garuda`*\n\n"
-        "**`!heal [Name] [Amount]`**\nRestores HP to a party member.\n*Example: `!heal Jin 50`*\n\n"
-        "**`!roll [Dice] [Modifiers]`**\nRolls dice with optional modifiers and conditions.\n*Examples: `!roll d20 adv`, `!roll 2d6+3`, `!roll d20 -2`*\n\n"
-    ), inline=False)
-    
-    embed.add_field(name="👑 Game Master Commands", value=(
-        "**`!startboss [Name] [HP]`**\nSpawns a boss and fully heals the party. Can be used multiple times for multi-boss fights.\n*Example: `!startboss Ifrit 1500`*\n\n"
-        "**`!spawnminion [Name] [HP]`**\nSpawns an add.\n*Example: `!spawnminion Bomb 100`*\n\n"
-        "**`!clearminions`**\nWipes all active adds from the board.\n\n"
-        "**`!bossdmg [Target] [Amount] [Mechanic]`**\nDeals unavoidable damage. Target can be a Character or 'All'.\n*Example: `!bossdmg All 50 Aerial-Blast`*\n\n"
-        "**`!addplayer [Name] [MaxHP]`**\nAdds a player to the party database.\n*Example: `!addplayer G-raha 350`*\n\n"
-        "**`!removeplayer [Name]`**\nRemoves a player from the party tracking.\n*Example: `!removeplayer Jin`*\n\n"
-        "**`!reset`**\nManually restores all party members to max HP and clears all enemies.\n\n"
-    ), inline=False)
-    
-    valid_chars = ', '.join(party_hp.keys()) if party_hp else "None"
-    embed.set_footer(text=f"Valid Characters: {valid_chars}")
-    
-    await ctx.send(embed=embed)
 
-# --- GM ONLY COMMANDS ---
+@bot.tree.command(name="status", description="Show HP for the party and all enemies")
+@app_commands.guild_only()
+async def status(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=status_embed(board(interaction.guild_id)))
 
-@bot.command(name='addplayer')
-async def add_player(ctx, name: str, max_hp: int):
-    """GM Command to dynamically add or expand a party member roster."""
-    global party_hp, max_party_hp
-    name = name.capitalize()
-    
-    max_party_hp[name] = max_hp
-    party_hp[name] = max_hp
-    
-    await ctx.send(f"⚔️ **A new ally joins the fray!** {name} has been added with {max_hp} Max HP.")
-    await check_status(ctx)
 
-@bot.command(name='removeplayer')
-async def remove_player(ctx, name: str):
-    """GM Command to dismiss or remove a party member."""
-    global party_hp, max_party_hp
-    name = name.capitalize()
-    
-    if name in party_hp:
-        del party_hp[name]
-        if name in max_party_hp:
-            del max_party_hp[name]
-        await ctx.send(f"👋 **{name} leaves the party.**")
-    else:
-        await ctx.send(f"Could not find a character named '{name}' in the party tracker.")
-    await check_status(ctx)
+# ---------------------------------------------------------------------------
+# GM commands (need Manage Server)
+# ---------------------------------------------------------------------------
 
-@bot.command(name='startboss')
-async def start_boss(ctx, name: str, hp: int):
-    """GM Command to spawn a boss."""
-    global bosses, party_hp
-    name = name.capitalize()
-    bosses[name] = {"hp": hp, "max_hp": hp}
-    
-    # Reset party HP for a fresh fight
-    party_hp = max_party_hp.copy()
-    
-    await ctx.send(f"🚨 **AN ENEMY DRAWS NEAR!** {name} has appeared with {hp} HP! 🚨")
+party_group = app_commands.Group(name="party", description="GM: manage the party", guild_only=True)
+enemy_group = app_commands.Group(name="enemy", description="GM: manage enemies", guild_only=True)
 
-@bot.command(name='spawnminion')
-async def spawn_minion(ctx, name: str, hp: int):
-    """Spawns a new minion."""
-    name = name.capitalize()
-    minions[name] = hp
-    await ctx.send(f"👾 **An add has spawned!** {name} appears with {hp} HP!")
 
-@bot.command(name='clearminions')
-async def clear_minions(ctx):
-    """Removes all active minions from the tracker."""
-    global minions
-    minions = {}
-    await ctx.send("🧹 **All minions have been cleared from the battlefield!**")
+@party_group.command(name="add", description="Add a party member (or update their max HP)")
+@gm_only
+async def party_add(interaction: discord.Interaction, name: str, max_hp: app_commands.Range[int, 1]):
+    party = board(interaction.guild_id)["party"]
+    key = find(party, name) or name.strip()
+    party[key] = {"hp": max_hp, "max": max_hp}
+    save_state()
+    await interaction.response.send_message(f"⚔️ **{key}** joins the party with {max_hp} HP.")
 
-@bot.command(name='bossdmg')
-async def boss_damage(ctx, target: str, amount: int, mechanic_name: str = "Auto-Attack"):
-    """GM Command to deal fixed damage."""
-    global party_hp
-    target = target.capitalize()
-    
-    embed = discord.Embed(title=f"💥 Boss Mechanic: {mechanic_name}", color=discord.Color.orange())
-    
-    if target == "All":
-        for role in party_hp:
-            party_hp[role] = max(0, party_hp[role] - amount)
-        embed.description = f"The boss hits the entire party for **{amount}** damage!"
-    elif target in party_hp:
-        party_hp[target] = max(0, party_hp[target] - amount)
-        embed.description = f"The boss strikes **{target}** for **{amount}** damage!"
-    else:
-        await ctx.send(f"Target must be a specific character ({', '.join(party_hp.keys())}) or 'All'.")
+
+@party_group.command(name="remove", description="Remove a party member")
+@app_commands.autocomplete(name=party_ac)
+@gm_only
+async def party_remove(interaction: discord.Interaction, name: str):
+    party = board(interaction.guild_id)["party"]
+    key = find(party, name)
+    if not key:
+        await interaction.response.send_message(f"'{name}' isn't in the party.", ephemeral=True)
         return
+    del party[key]
+    save_state()
+    await interaction.response.send_message(f"👋 **{key}** leaves the party.")
 
-    await ctx.send(embed=embed)
-    await check_status(ctx)
 
-@bot.command(name='heal')
-async def heal_player(ctx, target: str, amount: int):
-    """Allows healers to restore HP."""
-    global party_hp, max_party_hp
-    target = target.capitalize()
-    
-    if target in party_hp:
-        party_hp[target] = min(max_party_hp[target], party_hp[target] + amount)
-        await ctx.send(f"💚 **{target}** was healed for {amount} HP! (Current: {party_hp[target]}/{max_party_hp[target]})")
+@enemy_group.command(name="add", description="Spawn an enemy (boss or add)")
+@app_commands.describe(heal_party="Also fully heal the party, like the old !startboss")
+@gm_only
+async def enemy_add(interaction: discord.Interaction, name: str, hp: app_commands.Range[int, 1], heal_party: bool = False):
+    b = board(interaction.guild_id)
+    key = find(b["enemies"], name) or name.strip()
+    b["enemies"][key] = {"hp": hp, "max": hp}
+    if heal_party:
+        for entry in b["party"].values():
+            entry["hp"] = entry["max"]
+    save_state()
+    await interaction.response.send_message(f"🚨 **{key}** appears with {hp} HP!")
+
+
+@enemy_group.command(name="remove", description="Remove one enemy")
+@app_commands.autocomplete(name=enemy_ac)
+@gm_only
+async def enemy_remove(interaction: discord.Interaction, name: str):
+    enemies = board(interaction.guild_id)["enemies"]
+    key = find(enemies, name)
+    if not key:
+        await interaction.response.send_message(f"'{name}' isn't an active enemy.", ephemeral=True)
+        return
+    del enemies[key]
+    save_state()
+    await interaction.response.send_message(f"🧹 **{key}** has been removed.")
+
+
+@enemy_group.command(name="clear", description="Remove all enemies")
+@gm_only
+async def enemy_clear(interaction: discord.Interaction):
+    board(interaction.guild_id)["enemies"].clear()
+    save_state()
+    await interaction.response.send_message("🧹 All enemies cleared from the board.")
+
+
+bot.tree.add_command(party_group)
+bot.tree.add_command(enemy_group)
+
+
+@bot.tree.command(name="hit", description="GM: deal unavoidable damage (boss mechanics)")
+@app_commands.describe(target="A party member, or 'All'", amount="Damage dealt", mechanic="Name of the mechanic")
+@app_commands.autocomplete(target=party_ac)
+@app_commands.guild_only()
+@gm_only
+async def hit(interaction: discord.Interaction, target: str, amount: app_commands.Range[int, 1], mechanic: str = "Auto-Attack"):
+    party = board(interaction.guild_id)["party"]
+    embed = discord.Embed(title=f"💥 {mechanic}", color=discord.Color.orange())
+
+    if target.lower() == "all":
+        for name in party:
+            damage(party, name, amount)
+        embed.description = f"The entire party takes **{amount}** damage!"
     else:
-        await ctx.send(f"Invalid target. Please choose from: {', '.join(party_hp.keys())}.")
+        key = find(party, target)
+        if not key:
+            await interaction.response.send_message(f"'{target}' isn't in the party (or use 'All').", ephemeral=True)
+            return
+        down = damage(party, key, amount)
+        embed.description = f"**{key}** takes **{amount}** damage!" + (" 💀 Knocked out!" if down else "")
 
-# Run
-keep_alive()
-bot.run(os.environ.get('DISCORD_TOKEN'))
+    save_state()
+    await interaction.response.send_message(embeds=[embed, status_embed(board(interaction.guild_id))])
+
+
+@bot.tree.command(name="reset", description="GM: fully heal the party and clear all enemies")
+@app_commands.guild_only()
+@gm_only
+async def reset(interaction: discord.Interaction):
+    b = board(interaction.guild_id)
+    for entry in b["party"].values():
+        entry["hp"] = entry["max"]
+    b["enemies"].clear()
+    save_state()
+    await interaction.response.send_message("✨ The party rests and recovers. The board is clear.", embed=status_embed(b))
+
+
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    token = os.environ.get("DISCORD_TOKEN")
+    if not token:
+        raise SystemExit("Set the DISCORD_TOKEN environment variable first.")
+    keep_alive()
+    bot.run(token)
