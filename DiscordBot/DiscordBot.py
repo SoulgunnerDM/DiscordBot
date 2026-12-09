@@ -114,17 +114,43 @@ def is_down(b, name):
     return name in b["party"] and b["party"][name]["hp"] == 0
 
 
+def effects_text(entry):
+    fx = entry.get("effects") if entry else None
+    if not fx:
+        return ""
+    return " · 🌀 " + ", ".join(f"{name} ({rounds})" if rounds else name for name, rounds in fx.items())
+
+
+def tick_effects(b, name):
+    """End of this combatant's turn: count their timed effects down. Returns notes."""
+    entry = b["party"].get(name) or b["enemies"].get(name)
+    notes = []
+    for eff, rounds in list((entry or {}).get("effects", {}).items()):
+        if rounds > 0:  # 0 means "until removed"
+            if rounds == 1:
+                del entry["effects"][eff]
+                notes.append(f"🌀 **{name}**'s **{eff}** wore off.")
+            else:
+                entry["effects"][eff] = rounds - 1
+    return notes
+
+
 def init_advance(b):
-    """Move to the next turn, skipping knocked-out party members."""
+    """End the current turn and move to the next, skipping knocked-out party
+    members. Returns notes about effects that wore off."""
     init = init_state(b)
     n = len(init["order"])
+    notes = []
+    if 0 <= init["turn"] < n:
+        notes = tick_effects(b, init["order"][init["turn"]]["name"])
     for _ in range(n):
         init["turn"] += 1
         if init["turn"] >= n:
             init["turn"] = 0
             init["round"] += 1
         if not is_down(b, init["order"][init["turn"]]["name"]):
-            return
+            break
+    return notes
 
 
 def init_embed(b):
@@ -144,7 +170,7 @@ def init_embed(b):
         marker = "▶️" if init["active"] and i == init["turn"] else "▫️"
         side = "✨" if name in b["party"] else "😈"
         down = "💀 " if is_down(b, name) else ""
-        hp = f" · {hp_line(entry)}" if entry else ""
+        hp = f" · {hp_line(entry)}{effects_text(entry)}" if entry else ""
         lines.append(f"{marker} **{e['init']}** {down}{side} {name}{hp}")
     embed.description = "\n".join(lines)
     return embed
@@ -341,10 +367,10 @@ async def heal(interaction: discord.Interaction, target: str, amount: app_comman
 
 def status_embed(b):
     embed = discord.Embed(title="🛡️ Encounter Status", color=discord.Color.blue())
-    party = "\n".join(f"**{n}:** {hp_line(e)}" for n, e in b["party"].items()) or "*Nobody yet. Use `/party add`.*"
+    party = "\n".join(f"**{n}:** {hp_line(e)}{effects_text(e)}" for n, e in b["party"].items()) or "*Nobody yet. Use `/party add`.*"
     embed.add_field(name="✨ Party", value=party, inline=False)
     if b["enemies"]:
-        enemies = "\n".join(f"**{n}:** {hp_line(e)}" for n, e in b["enemies"].items())
+        enemies = "\n".join(f"**{n}:** {hp_line(e)}{effects_text(e)}" for n, e in b["enemies"].items())
         embed.add_field(name="😈 Enemies", value=enemies, inline=False)
     return embed
 
@@ -464,6 +490,7 @@ async def reset(interaction: discord.Interaction):
     b = board(interaction.guild_id)
     for entry in b["party"].values():
         entry["hp"] = entry["max"]
+        entry.pop("effects", None)
     b["enemies"].clear()
     b["initiative"] = new_initiative()
     save_state()
@@ -473,6 +500,47 @@ async def reset(interaction: discord.Interaction):
 # --- Initiative tracker -----------------------------------------------------
 
 init_group = app_commands.Group(name="init", description="Initiative tracker", guild_only=True)
+
+
+class EndTurnView(discord.ui.View):
+    """The 'End turn' button under each turn announcement."""
+
+    def __init__(self, guild_id, name, round_number):
+        super().__init__(timeout=None)
+        self.guild_id, self.name, self.round_number = guild_id, name, round_number
+
+    @discord.ui.button(label="End turn", style=discord.ButtonStyle.primary, emoji="➡️")
+    async def end_turn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        b = board(self.guild_id)
+        init = init_state(b)
+        order = init["order"]
+        still_current = (
+            init["active"] and 0 <= init["turn"] < len(order)
+            and order[init["turn"]]["name"] == self.name and init["round"] == self.round_number
+        )
+        if not still_current:
+            await interaction.response.send_message("That turn is already over.", ephemeral=True)
+            return
+        # Party members' turns: anyone can end them. Enemy turns: GM only.
+        if self.name not in b["party"] and not interaction.user.guild_permissions.manage_guild:
+            await interaction.response.send_message("Only the GM can end an enemy's turn.", ephemeral=True)
+            return
+
+        notes = init_advance(b)
+        save_state()
+        button.disabled = True
+        await interaction.response.edit_message(view=self)
+        await interaction.followup.send(**turn_payload(b, self.guild_id, "➡️ **{who}**, you're up!", notes))
+
+
+def turn_payload(b, guild_id, text, notes=()):
+    """Message, turn-order embed, and End turn button for the current turn."""
+    init = init_state(b)
+    who = init["order"][init["turn"]]["name"]
+    content = text.format(who=who)
+    if notes:
+        content += "\n" + "\n".join(notes)
+    return {"content": content, "embed": init_embed(b), "view": EndTurnView(guild_id, who, init["round"])}
 
 
 async def init_names_ac(interaction: discord.Interaction, current: str):
@@ -526,8 +594,7 @@ async def init_start(interaction: discord.Interaction):
     init.update(active=True, turn=-1, round=1)
     init_advance(b)
     save_state()
-    who = init["order"][init["turn"]]["name"]
-    await interaction.response.send_message(f"⚔️ **Combat begins!** **{who}** goes first.", embed=init_embed(b))
+    await interaction.response.send_message(**turn_payload(b, interaction.guild_id, "⚔️ **Combat begins!** **{who}** goes first."))
 
 
 @init_group.command(name="next", description="GM: end the current turn and move to the next")
@@ -538,10 +605,9 @@ async def init_next(interaction: discord.Interaction):
     if not init["active"]:
         await interaction.response.send_message("Combat hasn't started. Use `/init start`.", ephemeral=True)
         return
-    init_advance(b)
+    notes = init_advance(b)
     save_state()
-    who = init["order"][init["turn"]]["name"]
-    await interaction.response.send_message(f"➡️ **{who}**, you're up!", embed=init_embed(b))
+    await interaction.response.send_message(**turn_payload(b, interaction.guild_id, "➡️ **{who}**, you're up!", notes))
 
 
 @init_group.command(name="show", description="Show the turn order")
@@ -575,6 +641,62 @@ async def init_end(interaction: discord.Interaction):
 
 
 bot.tree.add_command(init_group)
+
+
+# --- Status effects ---------------------------------------------------------
+
+effect_group = app_commands.Group(name="effect", description="Status effects and buffs", guild_only=True)
+
+
+async def effect_ac(interaction: discord.Interaction, current: str):
+    """Suggest the effects on whoever was picked as the target."""
+    b = board(interaction.guild_id)
+    target = getattr(interaction.namespace, "target", None)
+    key = (find(b["party"], target) or find(b["enemies"], target)) if target else None
+    entry = b["party"].get(key) or b["enemies"].get(key) or {}
+    return suggest(entry.get("effects", {}), current)
+
+
+@effect_group.command(name="add", description="Put a status effect or buff on someone")
+@app_commands.describe(
+    target="Who it's on",
+    effect="Name, like Poison or Regen",
+    rounds="Lasts this many of their turns (0 = until removed)",
+)
+@app_commands.autocomplete(target=anyone_ac)
+async def effect_add(interaction: discord.Interaction, target: str, effect: str, rounds: app_commands.Range[int, 0, 99] = 0):
+    b = board(interaction.guild_id)
+    key = find(b["party"], target) or find(b["enemies"], target)
+    if not key:
+        await interaction.response.send_message(f"Can't find '{target}'.", ephemeral=True)
+        return
+    entry = b["party"].get(key) or b["enemies"].get(key)
+    effects = entry.setdefault("effects", {})
+    name = find(effects, effect) or effect.strip()
+    effects[name] = rounds
+    save_state()
+    length = f"for **{rounds}** of their turns" if rounds else "until removed"
+    await interaction.response.send_message(f"🌀 **{key}** is affected by **{name}** {length}.")
+
+
+@effect_group.command(name="remove", description="Remove a status effect from someone")
+@app_commands.autocomplete(target=anyone_ac, effect=effect_ac)
+async def effect_remove(interaction: discord.Interaction, target: str, effect: str):
+    b = board(interaction.guild_id)
+    key = find(b["party"], target) or find(b["enemies"], target)
+    entry = (b["party"].get(key) or b["enemies"].get(key)) if key else None
+    name = find(entry.get("effects", {}), effect) if entry else None
+    if not name:
+        await interaction.response.send_message(f"No effect named '{effect}' on '{target}'.", ephemeral=True)
+        return
+    del entry["effects"][name]
+    if not entry["effects"]:
+        del entry["effects"]
+    save_state()
+    await interaction.response.send_message(f"✨ **{name}** has been removed from **{key}**.")
+
+
+bot.tree.add_command(effect_group)
 
 
 # ---------------------------------------------------------------------------
