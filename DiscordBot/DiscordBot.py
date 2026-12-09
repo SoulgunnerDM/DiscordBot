@@ -57,6 +57,99 @@ def damage(group, key, amount):
     return group[key]["hp"] == 0
 
 
+# --- Initiative helpers -----------------------------------------------------
+# init = {"order": [{"name", "init"}, ...] sorted high to low, "turn": index into
+# order, "round": int, "active": bool}
+
+
+def new_initiative():
+    return {"order": [], "turn": 0, "round": 0, "active": False}
+
+
+def init_state(b):
+    return b.setdefault("initiative", new_initiative())
+
+
+def init_index(init, name):
+    for i, e in enumerate(init["order"]):
+        if e["name"] == name:
+            return i
+    return None
+
+
+def init_insert(init, name, value):
+    """Insert in sorted position (after anyone with an equal value)."""
+    order = init["order"]
+    i = len(order)
+    while i > 0 and order[i - 1]["init"] < value:
+        i -= 1
+    order.insert(i, {"name": name, "init": value})
+    # Inserted at or before the current turn: shift so the same person stays current.
+    if init["active"] and i <= init["turn"]:
+        init["turn"] += 1
+
+
+def init_remove(init, name):
+    i = init_index(init, name)
+    if i is None:
+        return False
+    del init["order"][i]
+    if not init["order"]:
+        init.update(new_initiative())  # nobody left, combat is over
+    elif init["active"]:
+        if i < init["turn"]:
+            init["turn"] -= 1
+        elif i == init["turn"] and init["turn"] >= len(init["order"]):
+            init["turn"] = 0
+            init["round"] += 1
+    return True
+
+
+def forget(b, name):
+    """Drop someone from initiative (defeated, removed from the party, etc.)."""
+    init_remove(init_state(b), name)
+
+
+def is_down(b, name):
+    return name in b["party"] and b["party"][name]["hp"] == 0
+
+
+def init_advance(b):
+    """Move to the next turn, skipping knocked-out party members."""
+    init = init_state(b)
+    n = len(init["order"])
+    for _ in range(n):
+        init["turn"] += 1
+        if init["turn"] >= n:
+            init["turn"] = 0
+            init["round"] += 1
+        if not is_down(b, init["order"][init["turn"]]["name"]):
+            return
+
+
+def init_embed(b):
+    init = init_state(b)
+    if init["active"]:
+        title = f"⏱️ Initiative · Round {init['round']}"
+    else:
+        title = "⏱️ Initiative (not started)"
+    embed = discord.Embed(title=title, color=discord.Color.teal())
+    if not init["order"]:
+        embed.description = "*Nobody has rolled yet. Use `/init roll`.*"
+        return embed
+    lines = []
+    for i, e in enumerate(init["order"]):
+        name = e["name"]
+        entry = b["party"].get(name) or b["enemies"].get(name)
+        marker = "▶️" if init["active"] and i == init["turn"] else "▫️"
+        side = "✨" if name in b["party"] else "😈"
+        down = "💀 " if is_down(b, name) else ""
+        hp = f" · {hp_line(entry)}" if entry else ""
+        lines.append(f"{marker} **{e['init']}** {down}{side} {name}{hp}")
+    embed.description = "\n".join(lines)
+    return embed
+
+
 # ---------------------------------------------------------------------------
 # Bot setup
 # ---------------------------------------------------------------------------
@@ -221,6 +314,7 @@ async def attack(interaction: discord.Interaction, attacker: str, target: str | 
     if down and in_enemies:
         embed.description = f"🎉 **{key} has been defeated!**"
         del group[key]
+        forget(b, key)
     elif down:
         embed.description = f"💀 **{key} is knocked out!**"
     else:
@@ -289,6 +383,7 @@ async def party_remove(interaction: discord.Interaction, name: str):
         await interaction.response.send_message(f"'{name}' isn't in the party.", ephemeral=True)
         return
     del party[key]
+    forget(board(interaction.guild_id), key)
     save_state()
     await interaction.response.send_message(f"👋 **{key}** leaves the party.")
 
@@ -317,6 +412,7 @@ async def enemy_remove(interaction: discord.Interaction, name: str):
         await interaction.response.send_message(f"'{name}' isn't an active enemy.", ephemeral=True)
         return
     del enemies[key]
+    forget(board(interaction.guild_id), key)
     save_state()
     await interaction.response.send_message(f"🧹 **{key}** has been removed.")
 
@@ -324,7 +420,10 @@ async def enemy_remove(interaction: discord.Interaction, name: str):
 @enemy_group.command(name="clear", description="Remove all enemies")
 @gm_only
 async def enemy_clear(interaction: discord.Interaction):
-    board(interaction.guild_id)["enemies"].clear()
+    b = board(interaction.guild_id)
+    for name in list(b["enemies"]):
+        forget(b, name)
+    b["enemies"].clear()
     save_state()
     await interaction.response.send_message("🧹 All enemies cleared from the board.")
 
@@ -366,8 +465,116 @@ async def reset(interaction: discord.Interaction):
     for entry in b["party"].values():
         entry["hp"] = entry["max"]
     b["enemies"].clear()
+    b["initiative"] = new_initiative()
     save_state()
     await interaction.response.send_message("✨ The party rests and recovers. The board is clear.", embed=status_embed(b))
+
+
+# --- Initiative tracker -----------------------------------------------------
+
+init_group = app_commands.Group(name="init", description="Initiative tracker", guild_only=True)
+
+
+async def init_names_ac(interaction: discord.Interaction, current: str):
+    return suggest([e["name"] for e in init_state(board(interaction.guild_id))["order"]], current)
+
+
+async def add_to_initiative(interaction, name, value, rolled=None):
+    """Shared by /init roll and /init set."""
+    b = board(interaction.guild_id)
+    key = find(b["party"], name) or find(b["enemies"], name)
+    if not key:
+        await interaction.response.send_message(f"'{name}' isn't in the party or enemy list.", ephemeral=True)
+        return
+    init = init_state(b)
+    if init_index(init, key) is not None:
+        await interaction.response.send_message(
+            f"**{key}** already has initiative. The GM can `/init remove` them first to redo it.", ephemeral=True
+        )
+        return
+    init_insert(init, key, value)
+    save_state()
+    if rolled is None:
+        await interaction.response.send_message(f"⏱️ **{key}** is set to initiative **{value}**.")
+    else:
+        await interaction.response.send_message(f"⏱️ **{key}** rolls initiative: 🎲 {rolled} → **{value}**")
+
+
+@init_group.command(name="roll", description="Roll initiative (d20 + modifier) for a party member or enemy")
+@app_commands.describe(name="Who is rolling", modifier="Number added to the d20")
+@app_commands.autocomplete(name=anyone_ac)
+async def init_roll(interaction: discord.Interaction, name: str, modifier: int = 0):
+    d20 = random.randint(1, 20)
+    await add_to_initiative(interaction, name, d20 + modifier, rolled=f"{d20}{modifier:+d}" if modifier else str(d20))
+
+
+@init_group.command(name="set", description="GM: set someone's initiative to a specific number")
+@app_commands.autocomplete(name=anyone_ac)
+@gm_only
+async def init_set(interaction: discord.Interaction, name: str, value: int):
+    await add_to_initiative(interaction, name, value)
+
+
+@init_group.command(name="start", description="GM: begin combat with everyone who has rolled")
+@gm_only
+async def init_start(interaction: discord.Interaction):
+    b = board(interaction.guild_id)
+    init = init_state(b)
+    if not init["order"]:
+        await interaction.response.send_message("Nobody has rolled initiative yet.", ephemeral=True)
+        return
+    init.update(active=True, turn=-1, round=1)
+    init_advance(b)
+    save_state()
+    who = init["order"][init["turn"]]["name"]
+    await interaction.response.send_message(f"⚔️ **Combat begins!** **{who}** goes first.", embed=init_embed(b))
+
+
+@init_group.command(name="next", description="GM: end the current turn and move to the next")
+@gm_only
+async def init_next(interaction: discord.Interaction):
+    b = board(interaction.guild_id)
+    init = init_state(b)
+    if not init["active"]:
+        await interaction.response.send_message("Combat hasn't started. Use `/init start`.", ephemeral=True)
+        return
+    init_advance(b)
+    save_state()
+    who = init["order"][init["turn"]]["name"]
+    await interaction.response.send_message(f"➡️ **{who}**, you're up!", embed=init_embed(b))
+
+
+@init_group.command(name="show", description="Show the turn order")
+async def init_show(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=init_embed(board(interaction.guild_id)))
+
+
+@init_group.command(name="remove", description="GM: take someone out of the turn order")
+@app_commands.autocomplete(name=init_names_ac)
+@gm_only
+async def init_remove_cmd(interaction: discord.Interaction, name: str):
+    b = board(interaction.guild_id)
+    init = init_state(b)
+    i = next((i for i, e in enumerate(init["order"]) if e["name"].lower() == name.strip().lower()), None)
+    if i is None:
+        await interaction.response.send_message(f"'{name}' isn't in the turn order.", ephemeral=True)
+        return
+    key = init["order"][i]["name"]
+    init_remove(init, key)
+    save_state()
+    await interaction.response.send_message(f"⏱️ **{key}** removed from initiative.", embed=init_embed(b))
+
+
+@init_group.command(name="end", description="GM: end combat and clear the turn order")
+@gm_only
+async def init_end(interaction: discord.Interaction):
+    b = board(interaction.guild_id)
+    b["initiative"] = new_initiative()
+    save_state()
+    await interaction.response.send_message("🏁 Combat ended. Initiative cleared.")
+
+
+bot.tree.add_command(init_group)
 
 
 # ---------------------------------------------------------------------------

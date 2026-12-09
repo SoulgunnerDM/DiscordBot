@@ -17,9 +17,16 @@ When inviting the bot, include the `applications.commands` scope so slash comman
 - `/attack <attacker> [target]` rolls a d100 (a natural 100 does double damage). Target is optional when there's only one enemy
 - `/heal <target> <amount>` restores HP
 - `/status` shows party and enemy HP
+- `/init roll <name> [modifier]` rolls d20 initiative for a party member or enemy
+- `/init show` shows the turn order
 
 **GM (needs the Manage Server permission)**
 - `/party add <name> <max_hp>` / `/party remove <name>`
 - `/enemy add <name> <hp> [heal_party]` / `/enemy remove <name>` / `/enemy clear`
 - `/hit <target|All> <amount> [mechanic]` deals unavoidable damage
-- `/reset` fully heals the party and clears all enemies
+- `/reset` fully heals the party, clears all enemies, and ends combat
+- `/init set <name> <value>` sets someone's initiative manually
+- `/init start` begins combat, `/init next` passes the turn, `/init end` clears it
+- `/init remove <name>` takes someone out of the order
+
+Defeated enemies, removed characters, and knocked-out party members are handled automatically: defeated or removed ones leave the turn order, and KO'd party members are skipped (shown with 💀).
