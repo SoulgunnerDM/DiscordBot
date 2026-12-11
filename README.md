@@ -1,37 +1,54 @@
 # CharaRP
-A custom Discord bot for FFXIV-style roleplay encounters, made for me and my wife.
 
-It tracks party and enemy HP, rolls dice, and handles d100 attacks. State is saved to `data.json`, so a restart doesn't wipe the fight.
+A Discord bot for running FFXIV-style roleplay combat encounters, built with Python and [discord.py](https://discordpy.readthedocs.io/). It started as a small project for me and my wife, and grew into a full encounter tracker.
+
+## Features
+
+- **Slash commands with autocomplete** for characters, enemies, and effects
+- **HP tracking** for a party and any number of enemies, with d100 attacks (a natural 100 deals double damage), healing, and friendly fire
+- **Dice roller** supporting `d20`, `2d6`, modifiers, and advantage/disadvantage
+- **Initiative tracker** with turn order, round counting, and an **End turn** button on each turn message
+- **Status effects** with optional durations that count down on the afflicted character's own turn
+- **GM controls** restricted to members with the Manage Server permission
+- **Persistent state** saved to `data.json` (written atomically), kept separately for each Discord server
+
+## Tech notes
+
+- Single-file bot (`DiscordBot/DiscordBot.py`) using `discord.app_commands` groups, autocomplete, and persistent `discord.ui.View` buttons
+- Combat state is plain JSON, with defeated or removed combatants dropped from the turn order automatically and knocked-out party members skipped
+- A tiny Flask server (`keep_alive.py`) lets a free host's health check keep the bot awake
 
 ## Setup
-1. `pip install -r DiscordBot/requirements.txt`
-2. Set the `DISCORD_TOKEN` environment variable to your bot token.
-3. Run `python DiscordBot/DiscordBot.py`
 
-When inviting the bot, include the `applications.commands` scope so slash commands show up.
+1. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications) and copy its token.
+2. Install dependencies: `pip install -r DiscordBot/requirements.txt`
+3. Set the token as an environment variable. **Never commit it to the repo.**
+   - macOS/Linux: `export DISCORD_TOKEN="your-token"`
+   - Windows (PowerShell): `$env:DISCORD_TOKEN="your-token"`
+4. Run it: `python DiscordBot/DiscordBot.py`
+5. Invite the bot with the `bot` and `applications.commands` scopes so slash commands show up.
 
 ## Commands
 
 **Everyone**
 - `/roll [dice] [modifier] [mode]` rolls dice like `d20` or `2d6`, with optional advantage/disadvantage on a single d20
-- `/attack <attacker> [target]` rolls a d100 (a natural 100 does double damage). Target is optional when there's only one enemy
+- `/attack <attacker> [target]` rolls a d100. Target is optional when there's only one enemy
 - `/heal <target> <amount>` restores HP
 - `/status` shows party and enemy HP
 - `/init roll <name> [modifier]` rolls d20 initiative for a party member or enemy
 - `/init show` shows the turn order
-- `/effect add <target> <effect> [rounds]` puts a status effect or buff on someone (`rounds` 0 = until removed)
+- `/effect add <target> <effect> [rounds]` adds a status effect (`rounds` 0 = until removed)
 - `/effect remove <target> <effect>` removes one
-- **End turn** button under each turn message. Anyone can end a party member's turn; only the GM can end an enemy's
 
-**GM (needs the Manage Server permission)**
+**GM (needs Manage Server)**
 - `/party add <name> <max_hp>` / `/party remove <name>`
 - `/enemy add <name> <hp> [heal_party]` / `/enemy remove <name>` / `/enemy clear`
 - `/hit <target|All> <amount> [mechanic]` deals unavoidable damage
+- `/init set <name> <value>`, `/init start`, `/init next`, `/init remove <name>`, `/init end`
 - `/reset` fully heals the party, clears all enemies, and ends combat
-- `/init set <name> <value>` sets someone's initiative manually
-- `/init start` begins combat, `/init next` passes the turn, `/init end` clears it
-- `/init remove <name>` takes someone out of the order
 
-Timed effects count down at the end of the afflicted character's own turn, and the bot announces when one wears off. Effects show in `/status` and `/init show`.
+Anyone can press **End turn** on a party member's turn; only the GM can end an enemy's.
 
-Defeated enemies, removed characters, and knocked-out party members are handled automatically: defeated or removed ones leave the turn order, and KO'd party members are skipped (shown with 💀).
+## Hosting note
+
+State lives in `data.json`. On hosts with an ephemeral filesystem (like free tiers on Render), it resets when the service restarts or redeploys, so re-add the party with `/party add`.
