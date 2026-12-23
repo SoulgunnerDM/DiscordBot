@@ -62,6 +62,41 @@ def next_number(enemies, base):
     return max(used, default=0) + 1
 
 
+def kind_of(entry):
+    """'boss' or 'add'. Enemies saved before kinds existed count as bosses."""
+    return entry.get("kind", "boss")
+
+
+def resolve_enemies(enemies, text):
+    """Turn 'Goblin 1, Goblin 2' (or a group like 'Goblin', or Boss / Adds / All)
+    into enemy names. Returns (ordered unique names, tokens that matched nothing)."""
+    found, missing = [], []
+
+    def add(names):
+        found.extend(n for n in names if n not in found)
+
+    for token in (t.strip() for t in (text or "all").split(",")):
+        if not token:
+            continue
+        low = token.lower()
+        exact = find(enemies, token)
+        if exact:
+            add([exact])
+        elif low == "all":
+            add(list(enemies))
+        elif low in ("boss", "bosses"):
+            add([n for n, e in enemies.items() if kind_of(e) == "boss"])
+        elif low in ("add", "adds"):
+            add([n for n, e in enemies.items() if kind_of(e) == "add"])
+        else:
+            group = [n for n in enemies if base_name(n).lower() == low]
+            if group:
+                add(group)
+            else:
+                missing.append(token)
+    return found, missing
+
+
 def roll_d100():
     """Returns (rolled, damage, is_crit). A natural 100 doubles damage."""
     rolled = random.randint(1, 100)
@@ -190,7 +225,10 @@ def init_embed(b):
         name = e["name"]
         entry = b["party"].get(name) or b["enemies"].get(name)
         marker = "▶️" if init["active"] and i == init["turn"] else "▫️"
-        side = "✨" if name in b["party"] else "😈"
+        if name in b["party"]:
+            side = "✨"
+        else:
+            side = "👑" if entry and kind_of(entry) == "boss" else "👾"
         down = "💀 " if is_down(b, name) else ""
         hp = f" · {hp_line(entry)}{effects_text(entry)}" if entry else ""
         lines.append(f"{marker} **{e['init']}** {down}{side} {name}{hp}")
@@ -251,6 +289,21 @@ async def party_ac(interaction: discord.Interaction, current: str):
 
 async def enemy_ac(interaction: discord.Interaction, current: str):
     return suggest(board(interaction.guild_id)["enemies"], current)
+
+
+def suggest_list(options, current):
+    """Autocomplete for comma-separated fields: complete only the last item."""
+    head, comma, tail = current.rpartition(",")
+    prefix = f"{head.strip()}, " if comma else ""
+    tail = tail.strip().lower()
+    values = [prefix + o for o in options if tail in o.lower()]
+    return [app_commands.Choice(name=v, value=v) for v in values if len(v) <= 100][:25]
+
+
+async def enemy_list_ac(interaction: discord.Interaction, current: str):
+    enemies = board(interaction.guild_id)["enemies"]
+    groups = sorted({base_name(n) for n in enemies if base_name(n) != n})
+    return suggest_list(["All", "Boss", "Adds", *groups, *enemies], current)
 
 
 async def anyone_ac(interaction: discord.Interaction, current: str):
@@ -391,9 +444,11 @@ def status_embed(b):
     embed = discord.Embed(title="🛡️ Encounter Status", color=discord.Color.blue())
     party = "\n".join(f"**{n}:** {hp_line(e)}{effects_text(e)}" for n, e in b["party"].items()) or "*Nobody yet. Use `/party add`.*"
     embed.add_field(name="✨ Party", value=party, inline=False)
-    if b["enemies"]:
-        enemies = "\n".join(f"**{n}:** {hp_line(e)}{effects_text(e)}" for n, e in b["enemies"].items())
-        embed.add_field(name="😈 Enemies", value=enemies, inline=False)
+    for kind, title in (("boss", "👑 Boss"), ("add", "👾 Adds")):
+        group = [(n, e) for n, e in b["enemies"].items() if kind_of(e) == kind]
+        if group:
+            text = "\n".join(f"**{n}:** {hp_line(e)}{effects_text(e)}" for n, e in group)
+            embed.add_field(name=title, value=text if len(text) <= 1024 else text[:1020] + "…", inline=False)
     return embed
 
 
@@ -440,16 +495,23 @@ async def party_remove(interaction: discord.Interaction, name: str):
 @app_commands.describe(
     hp="HP for each enemy",
     count="How many to spawn. More than 1 numbers them: Goblin 1, Goblin 2, ...",
+    kind="Boss or Add. Default: a single enemy is a Boss, several at once are Adds",
     heal_party="Also fully heal the party, like the old !startboss",
 )
+@app_commands.choices(kind=[
+    app_commands.Choice(name="Boss", value="boss"),
+    app_commands.Choice(name="Add", value="add"),
+])
 @gm_only
 async def enemy_add(
     interaction: discord.Interaction,
     name: str,
     hp: app_commands.Range[int, 1],
     count: app_commands.Range[int, 1, 25] = 1,
+    kind: str | None = None,
     heal_party: bool = False,
 ):
+    kind = kind or ("boss" if count == 1 else "add")
     b = board(interaction.guild_id)
     if count == 1:
         keys = [find(b["enemies"], name) or name.strip()]
@@ -458,48 +520,48 @@ async def enemy_add(
         start = next_number(b["enemies"], base)
         keys = [f"{base} {n}" for n in range(start, start + count)]
     for key in keys:
-        b["enemies"][key] = {"hp": hp, "max": hp}
+        b["enemies"][key] = {"hp": hp, "max": hp, "kind": kind}
     if heal_party:
         for entry in b["party"].values():
             entry["hp"] = entry["max"]
     save_state()
+    label = "boss" if kind == "boss" else "add"
     if count == 1:
-        msg = f"🚨 **{keys[0]}** appears with {hp} HP!"
+        msg = f"🚨 **{keys[0]}** appears with {hp} HP! *({label})*"
     else:
-        msg = f"🚨 **{count} enemies** appear with {hp} HP each: {', '.join(keys)}"
+        msg = f"🚨 **{count} {label}s** appear with {hp} HP each: {', '.join(keys)}"
     await interaction.response.send_message(msg)
 
 
-async def attacker_ac(interaction: discord.Interaction, current: str):
+async def resolve_or_complain(interaction, text):
+    """Resolve a comma-separated enemy list. On a problem, tell the GM and return None."""
     enemies = board(interaction.guild_id)["enemies"]
-    groups = sorted({base_name(n) for n in enemies if base_name(n) != n})
-    return suggest(["All", *groups, *enemies], current)
+    if not enemies:
+        await interaction.response.send_message("There are no enemies on the board.", ephemeral=True)
+        return None
+    names, missing = resolve_enemies(enemies, text)
+    if missing:
+        await interaction.response.send_message(
+            f"Couldn't find: {', '.join(missing)}. Separate names with commas, e.g. `Goblin 1, Goblin 2`.", ephemeral=True
+        )
+        return None
+    if not names:
+        await interaction.response.send_message("That doesn't match any enemies right now.", ephemeral=True)
+        return None
+    return names
 
 
-def pick_attackers(enemies, text):
-    """'All', a single enemy, or a group name like 'Goblin' (all Goblin N)."""
-    t = (text or "all").strip().lower()
-    if t == "all":
-        return list(enemies)
-    exact = find(enemies, t)
-    if exact:
-        return [exact]
-    return [n for n in enemies if base_name(n).lower() == t]
-
-
-@enemy_group.command(name="attack", description="GM: enemies attack (one, a group like Goblin, or All)")
+@enemy_group.command(name="attack", description="GM: enemies attack. List several, a group (Goblin), Boss, Adds, or All")
 @app_commands.describe(
-    attacker="One enemy, a group name like Goblin, or All (default)",
+    attackers="Comma-separated: Goblin 1, Goblin 2. Or a group (Goblin), Boss, Adds, All (default)",
     target="Party member to hit. Leave empty and each attacker picks a random conscious party member",
 )
-@app_commands.autocomplete(attacker=attacker_ac, target=party_ac)
+@app_commands.autocomplete(attackers=enemy_list_ac, target=party_ac)
 @gm_only
-async def enemy_attack(interaction: discord.Interaction, attacker: str = "All", target: str | None = None):
+async def enemy_attack(interaction: discord.Interaction, attackers: str = "All", target: str | None = None):
     b = board(interaction.guild_id)
-    attackers = pick_attackers(b["enemies"], attacker)
-    if not attackers:
-        msg = "There are no enemies on the board." if not b["enemies"] else f"No enemy or group named '{attacker}'."
-        await interaction.response.send_message(msg, ephemeral=True)
+    attackers = await resolve_or_complain(interaction, attackers)
+    if attackers is None:
         return
 
     fixed = None
@@ -551,15 +613,89 @@ async def enemy_remove(interaction: discord.Interaction, name: str):
     await interaction.response.send_message(f"🧹 **{key}** has been removed.")
 
 
-@enemy_group.command(name="clear", description="Remove all enemies")
+@enemy_group.command(name="clear", description="Remove all enemies, or just the adds or just the boss")
+@app_commands.describe(which="What to clear (default: everything)")
+@app_commands.choices(which=[
+    app_commands.Choice(name="Everything", value="all"),
+    app_commands.Choice(name="Adds only", value="add"),
+    app_commands.Choice(name="Boss only", value="boss"),
+])
 @gm_only
-async def enemy_clear(interaction: discord.Interaction):
+async def enemy_clear(interaction: discord.Interaction, which: str = "all"):
     b = board(interaction.guild_id)
-    for name in list(b["enemies"]):
+    gone = [n for n, e in b["enemies"].items() if which == "all" or kind_of(e) == which]
+    for name in gone:
+        del b["enemies"][name]
         forget(b, name)
-    b["enemies"].clear()
     save_state()
-    await interaction.response.send_message("🧹 All enemies cleared from the board.")
+    what = {"all": "All enemies", "add": "All adds", "boss": "The boss"}[which]
+    await interaction.response.send_message(f"🧹 {what} cleared from the board ({len(gone)} removed).")
+
+
+@enemy_group.command(name="damage", description="GM: deal flat damage to enemies with no roll")
+@app_commands.describe(
+    targets="Comma-separated: Goblin 1, Goblin 2. Or a group (Goblin), Boss, Adds, All",
+    amount="Damage dealt to each target",
+)
+@app_commands.autocomplete(targets=enemy_list_ac)
+@gm_only
+async def enemy_damage(interaction: discord.Interaction, targets: str, amount: app_commands.Range[int, 1]):
+    b = board(interaction.guild_id)
+    names = await resolve_or_complain(interaction, targets)
+    if names is None:
+        return
+    lines = []
+    for name in names:
+        if damage(b["enemies"], name, amount):
+            lines.append(f"**{name}** takes {amount} · 🎉 **defeated!**")
+            del b["enemies"][name]
+            forget(b, name)
+        else:
+            lines.append(f"**{name}** takes {amount} · ❤️ {hp_line(b['enemies'][name])}")
+    save_state()
+    embed = discord.Embed(title=f"💥 {amount} damage", description="\n".join(lines), color=discord.Color.red())
+    await interaction.response.send_message(embed=embed)
+
+
+@enemy_group.command(name="heal", description="GM: an enemy heals its allies. Rolls a d100 unless you give an amount")
+@app_commands.describe(
+    targets="Who gets healed: Goblin 1, Goblin 2, a group (Goblin), Boss, Adds, All",
+    healer="The enemy doing the healing (shown in the message)",
+    amount="Flat amount for each target. Leave empty to roll a d100 once for the whole cast",
+)
+@app_commands.autocomplete(targets=enemy_list_ac, healer=enemy_ac)
+@gm_only
+async def enemy_heal(interaction: discord.Interaction, targets: str, healer: str | None = None, amount: int | None = None):
+    b = board(interaction.guild_id)
+    if amount is not None and amount < 1:
+        await interaction.response.send_message("The amount has to be at least 1.", ephemeral=True)
+        return
+    who = None
+    if healer:
+        who = find(b["enemies"], healer)
+        if not who:
+            await interaction.response.send_message(f"'{healer}' isn't an active enemy.", ephemeral=True)
+            return
+    names = await resolve_or_complain(interaction, targets)
+    if names is None:
+        return
+
+    rolled = None
+    if amount is None:
+        rolled, amount, _ = roll_d100()  # no crit doubling for heals
+        amount = rolled
+    lines = []
+    for name in names:
+        entry = b["enemies"][name]
+        before = entry["hp"]
+        entry["hp"] = min(entry["max"], entry["hp"] + amount)
+        gained = entry["hp"] - before
+        lines.append(f"**{name}** +{gained} · ❤️ {hp_line(entry)}" if gained else f"**{name}** is already at full health")
+    save_state()
+    title = f"💚 {who} heals!" if who else "💚 Enemies are healed!"
+    roll_note = f"🎲 Rolled **{rolled}**\n" if rolled is not None else ""
+    embed = discord.Embed(title=title, description=roll_note + "\n".join(lines), color=discord.Color.green())
+    await interaction.response.send_message(embed=embed)
 
 
 bot.tree.add_command(party_group)
