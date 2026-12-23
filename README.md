@@ -42,8 +42,11 @@ A Discord bot for running FFXIV-style roleplay combat encounters, built with Pyt
 
 **GM (needs Manage Server)**
 - `/party add <name> <max_hp>` / `/party remove <name>`
-- `/enemy add <name> <hp> [heal_party]` / `/enemy remove <name>` / `/enemy clear`
+- `/enemy add <name> <hp> [count] [heal_party]` spawns enemies. With `count` above 1 they're numbered (Goblin 1, Goblin 2, ...)
+- `/enemy attack [attacker] [target]` makes enemies attack with d100 rolls. `attacker` can be one enemy, a group like `Goblin`, or `All` (default). Leave `target` empty and each attacker picks a random conscious party member
+- `/enemy remove <name>` / `/enemy clear`
 - `/hit <target|All> <amount> [mechanic]` deals unavoidable damage
+- `/init enemies [modifier] [grouped]` rolls initiative for every enemy at once (`grouped` gives each group, like all Goblins, one shared roll)
 - `/init set <name> <value>`, `/init start`, `/init next`, `/init remove <name>`, `/init end`
 - `/reset` fully heals the party, clears all enemies, and ends combat
 

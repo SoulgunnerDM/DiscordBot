@@ -47,6 +47,28 @@ def find(group, name):
     return None
 
 
+NUMBERED_RE = re.compile(r"^(.*\S)\s+(\d+)$")
+
+
+def base_name(name):
+    """'Goblin 3' -> 'Goblin'. Names without a trailing number are returned as-is."""
+    m = NUMBERED_RE.match(name)
+    return m.group(1) if m else name
+
+
+def next_number(enemies, base):
+    """The next free number for numbered copies of `base` (Goblin 1, Goblin 2, ...)."""
+    used = [int(m.group(2)) for n in enemies if (m := NUMBERED_RE.match(n)) and m.group(1).lower() == base.lower()]
+    return max(used, default=0) + 1
+
+
+def roll_d100():
+    """Returns (rolled, damage, is_crit). A natural 100 doubles damage."""
+    rolled = random.randint(1, 100)
+    crit = rolled == 100
+    return rolled, rolled * 2 if crit else rolled, crit
+
+
 def hp_line(entry):
     return f"{entry['hp']}/{entry['max']} HP"
 
@@ -414,18 +436,104 @@ async def party_remove(interaction: discord.Interaction, name: str):
     await interaction.response.send_message(f"👋 **{key}** leaves the party.")
 
 
-@enemy_group.command(name="add", description="Spawn an enemy (boss or add)")
-@app_commands.describe(heal_party="Also fully heal the party, like the old !startboss")
+@enemy_group.command(name="add", description="Spawn an enemy (boss or add), or several at once")
+@app_commands.describe(
+    hp="HP for each enemy",
+    count="How many to spawn. More than 1 numbers them: Goblin 1, Goblin 2, ...",
+    heal_party="Also fully heal the party, like the old !startboss",
+)
 @gm_only
-async def enemy_add(interaction: discord.Interaction, name: str, hp: app_commands.Range[int, 1], heal_party: bool = False):
+async def enemy_add(
+    interaction: discord.Interaction,
+    name: str,
+    hp: app_commands.Range[int, 1],
+    count: app_commands.Range[int, 1, 25] = 1,
+    heal_party: bool = False,
+):
     b = board(interaction.guild_id)
-    key = find(b["enemies"], name) or name.strip()
-    b["enemies"][key] = {"hp": hp, "max": hp}
+    if count == 1:
+        keys = [find(b["enemies"], name) or name.strip()]
+    else:
+        base = name.strip()
+        start = next_number(b["enemies"], base)
+        keys = [f"{base} {n}" for n in range(start, start + count)]
+    for key in keys:
+        b["enemies"][key] = {"hp": hp, "max": hp}
     if heal_party:
         for entry in b["party"].values():
             entry["hp"] = entry["max"]
     save_state()
-    await interaction.response.send_message(f"🚨 **{key}** appears with {hp} HP!")
+    if count == 1:
+        msg = f"🚨 **{keys[0]}** appears with {hp} HP!"
+    else:
+        msg = f"🚨 **{count} enemies** appear with {hp} HP each: {', '.join(keys)}"
+    await interaction.response.send_message(msg)
+
+
+async def attacker_ac(interaction: discord.Interaction, current: str):
+    enemies = board(interaction.guild_id)["enemies"]
+    groups = sorted({base_name(n) for n in enemies if base_name(n) != n})
+    return suggest(["All", *groups, *enemies], current)
+
+
+def pick_attackers(enemies, text):
+    """'All', a single enemy, or a group name like 'Goblin' (all Goblin N)."""
+    t = (text or "all").strip().lower()
+    if t == "all":
+        return list(enemies)
+    exact = find(enemies, t)
+    if exact:
+        return [exact]
+    return [n for n in enemies if base_name(n).lower() == t]
+
+
+@enemy_group.command(name="attack", description="GM: enemies attack (one, a group like Goblin, or All)")
+@app_commands.describe(
+    attacker="One enemy, a group name like Goblin, or All (default)",
+    target="Party member to hit. Leave empty and each attacker picks a random conscious party member",
+)
+@app_commands.autocomplete(attacker=attacker_ac, target=party_ac)
+@gm_only
+async def enemy_attack(interaction: discord.Interaction, attacker: str = "All", target: str | None = None):
+    b = board(interaction.guild_id)
+    attackers = pick_attackers(b["enemies"], attacker)
+    if not attackers:
+        msg = "There are no enemies on the board." if not b["enemies"] else f"No enemy or group named '{attacker}'."
+        await interaction.response.send_message(msg, ephemeral=True)
+        return
+
+    fixed = None
+    if target:
+        fixed = find(b["party"], target)
+        if not fixed:
+            await interaction.response.send_message(f"'{target}' isn't in the party.", ephemeral=True)
+            return
+    elif not any(e["hp"] > 0 for e in b["party"].values()):
+        await interaction.response.send_message("Nobody in the party is left standing to hit.", ephemeral=True)
+        return
+
+    lines, total = [], 0
+    for atk in attackers:
+        standing = [n for n, e in b["party"].items() if e["hp"] > 0]
+        tgt = fixed or (random.choice(standing) if standing else None)
+        if tgt is None:
+            lines.append(f"**{atk}** → *no one left to hit*")
+            continue
+        if b["party"][tgt]["hp"] == 0:
+            lines.append(f"**{atk}** → **{tgt}** *(already down)*")
+            continue
+        rolled, dmg, crit = roll_d100()
+        down = damage(b["party"], tgt, dmg)
+        total += dmg
+        hit = f"🎲 {rolled}" + (f" 💥 **CRIT** ×2 = **{dmg}**" if crit else "")
+        result = "💀 **knocked out!**" if down else f"❤️ {hp_line(b['party'][tgt])}"
+        lines.append(f"**{atk}** → **{tgt}**: {hit} · {result}")
+
+    save_state()
+    who = attackers[0] if len(attackers) == 1 else f"{len(attackers)} enemies"
+    embed = discord.Embed(title=f"👹 {who} attack!", description="\n".join(lines), color=discord.Color.red())
+    embed.set_footer(text=f"Total damage dealt: {total}")
+    await interaction.response.send_message(embed=embed)
 
 
 @enemy_group.command(name="remove", description="Remove one enemy")
@@ -574,6 +682,34 @@ async def add_to_initiative(interaction, name, value, rolled=None):
 async def init_roll(interaction: discord.Interaction, name: str, modifier: int = 0):
     d20 = random.randint(1, 20)
     await add_to_initiative(interaction, name, d20 + modifier, rolled=f"{d20}{modifier:+d}" if modifier else str(d20))
+
+
+@init_group.command(name="enemies", description="GM: roll initiative for every enemy that doesn't have one yet")
+@app_commands.describe(
+    modifier="Number added to each d20",
+    grouped="One roll per group, so all Goblin N share the same initiative",
+)
+@gm_only
+async def init_enemies(interaction: discord.Interaction, modifier: int = 0, grouped: bool = False):
+    b = board(interaction.guild_id)
+    init = init_state(b)
+    pending = [n for n in b["enemies"] if init_index(init, n) is None]
+    if not pending:
+        await interaction.response.send_message("Every enemy already has initiative (or there are none).", ephemeral=True)
+        return
+
+    group_rolls, lines = {}, []
+    for name in pending:
+        key = base_name(name).lower() if grouped else name
+        if key not in group_rolls:
+            group_rolls[key] = random.randint(1, 20)
+        d20 = group_rolls[key]
+        init_insert(init, name, d20 + modifier)
+        lines.append(f"**{name}**: 🎲 {d20}{modifier:+d} → **{d20 + modifier}**" if modifier else f"**{name}**: 🎲 {d20}")
+
+    save_state()
+    embed = discord.Embed(title="⏱️ Enemy initiative", description="\n".join(lines), color=discord.Color.teal())
+    await interaction.response.send_message(embed=embed)
 
 
 @init_group.command(name="set", description="GM: set someone's initiative to a specific number")
